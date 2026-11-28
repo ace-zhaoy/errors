@@ -33,9 +33,11 @@ func NewWithJoin(errs ...error) ErrorJoin {
 	return e
 }
 
+// ErrorJoin collects errors in append order. Reads can run concurrently with Append.
 type ErrorJoin interface {
 	error
 	Append(error)
+	// Unwrap returns a snapshot of the child slice.
 	Unwrap() []error
 	Len() int
 	ToError() error
@@ -43,17 +45,15 @@ type ErrorJoin interface {
 
 type withJoin struct {
 	errs []error
-	mu   sync.Mutex
+	mu   sync.RWMutex
 }
 
 func (w *withJoin) Error() string {
-	if len(w.errs) == 0 {
-		return ""
-	}
 	var builder strings.Builder
-	builder.WriteString(w.errs[0].Error())
-	for _, err := range w.errs[1:] {
-		builder.WriteByte('\n')
+	for i, err := range w.Unwrap() {
+		if i > 0 {
+			builder.WriteByte('\n')
+		}
 		builder.WriteString(err.Error())
 	}
 	return builder.String()
@@ -68,42 +68,35 @@ func (w *withJoin) Append(err error) {
 	w.errs = append(w.errs, err)
 }
 
-func (w *withJoin) Is(err error) bool {
-	for _, e := range w.errs {
-		if Is(e, err) {
-			return true
-		}
-	}
-	return false
-}
-
 func (w *withJoin) Unwrap() []error {
-	return w.errs
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	errs := make([]error, len(w.errs))
+	copy(errs, w.errs)
+	return errs
 }
 
 func (w *withJoin) Format(s fmt.State, verb rune) {
-	switch verb {
-	case 'v':
-		if s.Flag('+') {
-			for _, err := range w.errs {
-				fmt.Fprintf(s, "%+v\n", err)
+	if verb == 'v' && s.Flag('+') {
+		for i, err := range w.Unwrap() {
+			if i > 0 {
+				io.WriteString(s, "\n")
 			}
-			return
+			fmt.Fprintf(s, "%+v", err)
 		}
-		fallthrough
-	case 's', 'q':
-		for _, err := range w.errs {
-			io.WriteString(s, err.Error())
-		}
+		return
 	}
+	formatErrorText(s, verb, w)
 }
 
 func (w *withJoin) Len() int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	return len(w.errs)
 }
 
 func (w *withJoin) ToError() error {
-	if len(w.errs) == 0 {
+	if w.Len() == 0 {
 		return nil
 	}
 	return w

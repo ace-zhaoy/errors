@@ -9,6 +9,8 @@ go get github.com/ace-zhaoy/errors
 # Usage
 ## stack trace
 If err is nil, WithStack returns nil.
+`WithStack` does not add another stack when this package's wrappers or `Join` already expose one through `%+v`. It does not inspect inside other wrappers, such as `fmt.Errorf` with `%w` or a wrapper that only implements `Cause()`: they may hide the inner stack, so it records the current call site instead. Use `WithStackForce` to record the call site even when a stack is already visible.
+
 #### Example 1
 ```go
 package main
@@ -278,6 +280,10 @@ func A() (err error) {
 ```
 
 ## Error join
+`LatestCode` and `LatestMessage` check the current error first, then search joined branches depth-first in order and return the first match, or `nil` if none matches. They follow both standard single-error wrappers (such as `fmt.Errorf` with `%w`) and legacy `Cause()` wrappers. `Cause` follows the same single-error chain but stops at an aggregate instead of choosing one of its children.
+
+`Join` separates errors with newlines. `%s` and `%v` print `Error()`; `%q` quotes and escapes that entire string. `%+v` prints each child's verbose output with a newline between children, without adding a trailing newline.
+
 ```go
 err1 := errors.New("error 1")
 err2 := errors.New("error 2")
@@ -289,6 +295,8 @@ fmt.Println(errors.Is(err, err1))
 fmt.Println(errors.Is(err, err2))
 // output: true
 ```
+
+`NewWithJoin` supports concurrent `Append` and reads. Its `Unwrap()` returns a snapshot of the child slice: replacing a snapshot entry does not change the join. `ToError()` returns `nil` when empty and the live join otherwise.
 
 ```go
 err := errors.NewWithJoin()
