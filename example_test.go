@@ -203,46 +203,17 @@ func ExampleWrapForce() {
 }
 
 func ExampleCause() {
-	err := func() error {
-		return errors.Wrap(causeErr, "err1")
-	}()
+	err := fmt.Errorf("read: %w", errors.Wrap(causeErr, "decode"))
+	fmt.Println("wrapped:", err)
+	fmt.Println("cause:", errors.Cause(err))
 
-	err = func() error {
-		return errors.Wrap(err, "err2")
-	}()
-
-	causeResErr := errors.Cause(err)
-
-	fmt.Printf("causeErr: %s\n", causeErr)
-	fmt.Printf("causeResErr: %s\n", causeResErr)
-	fmt.Printf("err: %s\n", err)
+	joined := errors.Join(err, errors.New("write failed"))
+	fmt.Println("aggregate preserved:", errors.Cause(joined) == joined)
 
 	// Output:
-	//causeErr:  go err
-	//causeResErr:  go err
-	//err:  err2 -> {err1 -> {go err}}
-
-	fmt.Printf("%+v ", err)
-	// Example Output:
-	// go err
-	// err1
-	// github.com/ace-zhaoy/errors_test.ExampleCause.func1
-	//         /go/src/errors/example_test.go:162
-	// github.com/ace-zhaoy/errors_test.ExampleCause
-	//         /go/src/errors/example_test.go:163
-	// testing.runExample
-	//         /usr/local/go/src/testing/run_example.go:63
-	// testing.runExamples
-	//         /usr/local/go/src/testing/example.go:44
-	// testing.(*M).Run
-	//         /usr/local/go/src/testing/testing.go:1721
-	// main.main
-	//         _testmain.go:53
-	// runtime.main
-	//         /usr/local/go/src/runtime/proc.go:250
-	// runtime.goexit
-	//         /usr/local/go/src/runtime/asm_amd64.s:1571
-	// err2
+	// wrapped: read: decode -> {go err}
+	// cause: go err
+	// aggregate preserved: true
 }
 
 const (
@@ -445,8 +416,6 @@ func checkRecover3() (err error) {
 		err = e
 	})
 	panic("test panic")
-
-	return nil
 }
 
 func ExampleCheck_panic() {

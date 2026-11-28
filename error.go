@@ -83,18 +83,22 @@ func (w *withMessage) Wrapf(err error, format string, args ...any) error {
 }
 
 func (w *withMessage) Format(s fmt.State, verb rune) {
-	switch verb {
-	case 'v':
-		if s.Flag('+') {
-			if w.Cause() != nil {
-				fmt.Fprintf(s, "%+v\n", w.Cause())
-			}
-			io.WriteString(s, w.Message())
-			return
+	if verb == 'v' && s.Flag('+') {
+		if w.cause != nil {
+			fmt.Fprintf(s, "%+v\n", w.cause)
 		}
-		fallthrough
-	case 's', 'q':
-		io.WriteString(s, w.Error())
+		io.WriteString(s, w.message)
+		return
+	}
+	formatErrorText(s, verb, w)
+}
+
+func formatErrorText(s fmt.State, verb rune, err error) {
+	switch verb {
+	case 's', 'v':
+		io.WriteString(s, err.Error())
+	case 'q':
+		fmt.Fprintf(s, "%q", err.Error())
 	}
 }
 
@@ -182,19 +186,14 @@ func (w *withCode) Is(err error) bool {
 }
 
 func (w *withCode) Format(s fmt.State, verb rune) {
-	switch verb {
-	case 'v':
-		if s.Flag('+') {
-			if w.cause != nil {
-				fmt.Fprintf(s, "%+v\n", w.cause)
-			}
-			fmt.Fprintf(s, "%d: %s", w.code, w.message)
-			return
+	if verb == 'v' && s.Flag('+') {
+		if w.cause != nil {
+			fmt.Fprintf(s, "%+v\n", w.cause)
 		}
-		fallthrough
-	case 's', 'q':
-		io.WriteString(s, w.Error())
+		fmt.Fprintf(s, "%d: %s", w.code, w.message)
+		return
 	}
+	formatErrorText(s, verb, w)
 }
 
 type withStack struct {
@@ -226,19 +225,14 @@ func (w *withStack) Wrap(err error) error {
 }
 
 func (w *withStack) Format(s fmt.State, verb rune) {
-	switch verb {
-	case 'v':
-		if s.Flag('+') {
-			fmt.Fprintf(s, "%+v", w.error)
-			if w.stack != nil {
-				w.stack.Format(s, verb)
-			}
-			return
+	if verb == 'v' && s.Flag('+') {
+		fmt.Fprintf(s, "%+v", w.error)
+		if w.stack != nil {
+			w.stack.Format(s, verb)
 		}
-		fallthrough
-	case 's', 'q':
-		io.WriteString(s, w.Error())
+		return
 	}
+	formatErrorText(s, verb, w)
 }
 
 type causer interface {
@@ -246,20 +240,28 @@ type causer interface {
 }
 
 func stackExists(err error) bool {
+	// Only follow wrappers known to forward %+v. Cause and Unwrap don't guarantee that.
 	for err != nil {
-		if e, ok := err.(*withStack); ok {
+		switch e := err.(type) {
+		case *withStack:
 			if e.stack != nil {
 				return true
 			}
-			err = e.Cause()
-			continue
+			err = e.error
+		case *withMessage:
+			err = e.cause
+		case *withCode:
+			err = e.cause
+		case *withJoin:
+			for _, child := range e.Unwrap() {
+				if stackExists(child) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
 		}
-
-		e, ok := err.(causer)
-		if !ok {
-			break
-		}
-		err = e.Cause()
 	}
 	return false
 }
@@ -364,14 +366,30 @@ func WrapForce(err error, format string, args ...any) error {
 	}
 }
 
+type multiUnwrapper interface {
+	Unwrap() []error
+}
+
+func singleCause(err error) error {
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		return e.Unwrap()
+	case multiUnwrapper:
+		return nil
+	case causer:
+		return e.Cause()
+	}
+	return nil
+}
+
+// Cause follows single-error wrappers and returns a multi-error cause intact.
 func Cause(err error) error {
 	for err != nil {
-		cause, ok := err.(causer)
-		if !ok || cause.Cause() == nil {
+		next := singleCause(err)
+		if next == nil {
 			break
 		}
-
-		err = cause.Cause()
+		err = next
 	}
 	return err
 }
@@ -385,41 +403,38 @@ func Is(err, target error) bool {
 }
 
 func As(err error, target any) bool {
-	return errors.As(err, &target)
+	return errors.As(err, target)
 }
 
-// LatestCode returns the latest ErrorCode
+// LatestCode returns the first ErrorCode in depth-first, left-to-right order.
 func LatestCode(err error) ErrorCode {
-	for err != nil {
-		ex, ok := err.(ErrorCode)
-		if ok {
-			return ex
-		}
-
-		e, ok := err.(causer)
-		if !ok {
-			break
-		}
-		err = e.Cause()
-	}
-	return nil
+	code, _ := firstMatch[ErrorCode](err)
+	return code
 }
 
-// LatestMessage returns the latest ErrorMessage
+// LatestMessage returns the first ErrorMessage in depth-first, left-to-right order.
 func LatestMessage(err error) ErrorMessage {
-	for err != nil {
-		ex, ok := err.(ErrorMessage)
-		if ok {
-			return ex
-		}
+	message, _ := firstMatch[ErrorMessage](err)
+	return message
+}
 
-		e, ok := err.(causer)
-		if !ok {
+func firstMatch[T error](err error) (T, bool) {
+	for err != nil {
+		if match, ok := err.(T); ok {
+			return match, true
+		}
+		if e, ok := err.(multiUnwrapper); ok {
+			for _, child := range e.Unwrap() {
+				if match, ok := firstMatch[T](child); ok {
+					return match, true
+				}
+			}
 			break
 		}
-		err = e.Cause()
+		err = singleCause(err)
 	}
-	return nil
+	var zero T
+	return zero, false
 }
 
 // Recover Use with Check

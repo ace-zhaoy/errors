@@ -201,6 +201,18 @@ func TestNewWithStack(t *testing.T) {
 	}
 }
 
+func TestErrorTextFormat(t *testing.T) {
+	const text = "a \"quote\", a\\path\nand a tab\t"
+	for _, err := range []error{New(text), NewWithCode(42, "%s", text), WithStack(New(text))} {
+		for _, format := range []string{"%s", "%v", "%q"} {
+			got, want := fmt.Sprintf(format, err), fmt.Sprintf(format, err.Error())
+			if got != want {
+				t.Errorf("%T with %s = %q, want %q", err, format, got, want)
+			}
+		}
+	}
+}
+
 func TestCause(t *testing.T) {
 	err1 := Wrap(ErrCodeUserNotFound, "err1")
 	err2 := Wrap(err1, "err2")
@@ -303,6 +315,53 @@ func TestIs(t *testing.T) {
 				t.Errorf("Is() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAs(t *testing.T) {
+	want := NewWithCode(42, "not found")
+	err := fmt.Errorf("request: %w", WithStack(want))
+	var got ErrorCode
+	if !As(err, &got) || got != want {
+		t.Fatalf("As did not assign the wrapped ErrorCode: got %v, want %v", got, want)
+	}
+	for _, miss := range []error{nil, New("not a code")} {
+		if As(miss, &got) || got != want {
+			t.Errorf("As(%v) should return false and leave the target unchanged", miss)
+		}
+	}
+	t.Run("invalid target", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Error("As with a non-pointer target did not panic")
+			}
+		}()
+		As(err, 42)
+	})
+}
+
+type legacyWrapper struct{ error }
+
+func (w legacyWrapper) Cause() error { return w.error }
+
+func TestLookupErrorTree(t *testing.T) {
+	message := NewWithMessage("first message")
+	code := NewWithCode(1, "first code")
+	chain := fmt.Errorf("read: %w", legacyWrapper{code})
+	joined := Join(errors.New("skip"), Join(message, chain), NewWithCode(2, "second code"))
+	err := legacyWrapper{fmt.Errorf("request: %w", joined)}
+
+	if got := Cause(chain); got != code {
+		t.Errorf("Cause on a mixed chain = %v, want %v", got, code)
+	}
+	if got := Cause(err); got != joined {
+		t.Errorf("Cause on a wrapped Join = %v, want the whole Join", got)
+	}
+	if got := LatestMessage(err); got != message {
+		t.Errorf("LatestMessage = %v, want %v", got, message)
+	}
+	if got := LatestCode(err); got != code {
+		t.Errorf("LatestCode = %v, want %v", got, code)
 	}
 }
 

@@ -168,9 +168,8 @@ type error interface {
 ```
 
 ### 2. 对外部包返回的 error 增加堆栈跟踪
-如果不清楚接收到的 error 是否有堆栈跟踪，可以使用 `errors.WithStack()` 进行包装<br>
-该方法会检测是否有堆栈跟踪，且不会重复增加堆栈跟踪<br>
-也可以使用 `errors.Wrap()`，在增加堆栈跟踪的同时增加 message 消息
+不确定收到的错误是否带有堆栈时，可以用 `WithStack` 包装。如果本包的包装器或 `Join` 已经能通过 `%+v` 打印堆栈，`WithStack` 不会重复添加。它不会检查其他包装器内部的堆栈：例如 `fmt.Errorf` 的 `%w` 包装或只实现 `Cause()` 的包装器可能隐藏内层堆栈，此时会记录当前调用位置。需要强制记录当前调用位置时，使用 `WithStackForce`；要同时补充错误消息，可以使用 `Wrap`。
+
 ```go
 package main
 
@@ -390,6 +389,10 @@ func A() (err error) {
 ```
 
 ## Error join
+`LatestCode` 和 `LatestMessage` 先检查当前错误，再按子错误的顺序深度优先查找，返回第一个匹配项，找不到则返回 `nil`。两者都支持标准的单错误包装（如 `fmt.Errorf` 的 `%w`）和旧式 `Cause()` 包装。`Cause` 沿单错误链查找，但遇到聚合错误时会返回该错误本身，不会任选一个子错误作为根因。
+
+`Join` 用换行分隔子错误。`%s` 和 `%v` 输出 `Error()` 的文本；`%q` 为整段文本加引号并转义。`%+v` 保留每个子错误的详细输出，只在子错误之间添加换行，末尾不额外换行。
+
 ```go
 err1 := errors.New("error 1")
 err2 := errors.New("error 2")
@@ -401,6 +404,8 @@ fmt.Println(errors.Is(err, err1))
 fmt.Println(errors.Is(err, err2))
 // output: true
 ```
+
+`NewWithJoin` 支持并发追加和读取。`Unwrap()` 返回子错误切片的快照，替换快照中的元素不会改变原集合。`ToError()` 在集合为空时返回 `nil`，否则返回同一个聚合错误，仍可看到后续追加的子错误。
 
 ```go
 err := errors.NewWithJoin()

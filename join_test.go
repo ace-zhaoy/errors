@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -110,31 +109,77 @@ func Test_withJoin_Error(t *testing.T) {
 }
 
 func Test_withJoin_Append(t *testing.T) {
-	runtime.GOMAXPROCS(runtime.NumCPU() + 1)
-	jerr := NewWithJoin()
-	errs := []error{
-		New("err0"),
-		New("err1"),
-		New("err2"),
-		New("err3"),
-		New("err4"),
-		New("err5"),
-		New("err6"),
-		New("err7"),
-		New("err8"),
-		New("err9"),
+	const workers, perWorker = 4, 16
+	first := NewWithMessage("first")
+	joined := NewWithJoin(first)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for n := 0; n < perWorker; n++ {
+				joined.Append(New("next"))
+				if joined.ToError() == nil || joined.Len() < 2 || joined.Unwrap()[0] != first {
+					t.Error("Join lost an error during append")
+					return
+				}
+				var msg ErrorMessage
+				if !Is(joined, first) || !As(joined, &msg) || msg != first {
+					t.Error("first error no longer matches during append")
+					return
+				}
+				if !strings.HasPrefix(joined.Error(), "first\n") || !strings.HasPrefix(fmt.Sprintf("%+v", joined), "first\n") {
+					t.Error("Join output lost its first error during append")
+					return
+				}
+			}
+		}()
 	}
-	g := sync.WaitGroup{}
-	for _, err := range errs {
-		g.Add(1)
-		go func(err error) {
-			defer g.Done()
-			jerr.Append(err)
-		}(err)
+	close(start)
+	wg.Wait()
+	if got, want := joined.Len(), 1+workers*perWorker; got != want {
+		t.Errorf("Len() = %d, want %d", got, want)
 	}
-	g.Wait()
-	if len(jerr.Unwrap()) != len(errs) {
-		t.Errorf("Append() = %v, want %v", len(jerr.Unwrap()), len(errs))
+}
+
+func TestJoinUnwrapSnapshot(t *testing.T) {
+	joined := NewWithJoin(nil)
+	joined.Append(nil)
+	if joined.ToError() != nil {
+		t.Fatal("ToError() should be nil before the first non-nil append")
+	}
+	first, second := New("first"), New("second")
+	joined.Append(first)
+	joined.Append(second)
+	snapshot := joined.Unwrap()
+	snapshot[0] = second
+	if got := joined.Unwrap(); !reflect.DeepEqual(got, []error{first, second}) {
+		t.Errorf("changing an Unwrap snapshot changed the Join: %v", got)
+	}
+}
+
+type matchCounter struct{ is, as int }
+
+func (c *matchCounter) Error() string { return "unmatched" }
+func (c *matchCounter) Is(error) bool { c.is++; return false }
+func (c *matchCounter) As(any) bool   { c.as++; return false }
+
+func TestJoinMatching(t *testing.T) {
+	counter := new(matchCounter)
+	first := NewWithCode(1, "first")
+	err := fmt.Errorf("operation: %w", Join(Join(first, counter), NewWithCode(2, "second")))
+	var code ErrorCode
+	if !errors.As(err, &code) || code != first {
+		t.Errorf("errors.As did not assign the first joined code: %v", code)
+	}
+	var missing *withStack
+	if errors.Is(err, errors.New("missing")) || errors.As(err, &missing) {
+		t.Fatal("unexpected match in joined errors")
+	}
+	if counter.is != 1 || counter.as != 1 {
+		t.Errorf("visited one leaf Is=%d, As=%d times, want once each", counter.is, counter.as)
 	}
 }
 
@@ -181,7 +226,7 @@ func Test_withJoin_Is(t *testing.T) {
 			w := &withJoin{
 				errs: tt.fields.errs,
 			}
-			if got := w.Is(tt.args.err); got != tt.want {
+			if got := errors.Is(w, tt.args.err); got != tt.want {
 				t.Errorf("Is() = %v, want %v", got, tt.want)
 			}
 		})
@@ -192,22 +237,42 @@ func Test_withJoin_Format(t *testing.T) {
 	err1 := errors.New("error 1")
 	err2 := New("error 2")
 	err3 := NewWithStack("error 3")
-	e := &withJoin{errs: []error{err1, err2, err3}}
+	e := Join(err1, err2, err3)
 
 	tests := []struct {
 		format   string
 		expected string
 	}{
-		{"%s", "error 1error 2error 3"},
-		{"%q", "error 1error 2error 3"},
-		{"%v", "error 1error 2error 3"},
-		{"%+v", "error 1\nerror 2\nerror 3\ngithub.com/ace-zhaoy/errors.Test_withJoin_Format"},
+		{"%s", "error 1\nerror 2\nerror 3"},
+		{"%q", `"error 1\nerror 2\nerror 3"`},
+		{"%v", "error 1\nerror 2\nerror 3"},
+		{"%+v", "error 1\nerror 2\n" + fmt.Sprintf("%+v", err3)},
 	}
 	for _, tt := range tests {
-		got := fmt.Sprintf(tt.format, e)
-		got = strings.SplitN(got, "\n\t", 2)[0]
-		if got != tt.expected {
-			t.Errorf("expected %q, got %q", tt.expected, got)
+		if got := fmt.Sprintf(tt.format, e); got != tt.expected {
+			t.Errorf("Join with %s = %q, want %q", tt.format, got, tt.expected)
+		}
+	}
+}
+
+func TestJoinStackVisibility(t *testing.T) {
+	leaf := NewWithStack("traced")
+	joined := Join(New("plain"), Join(leaf))
+	opaque := fmt.Errorf("outer: %w", leaf)
+	for _, tt := range []struct {
+		name   string
+		err    error
+		stacks int
+	}{
+		{"already visible", WithStack(joined), 1},
+		{"add a message", Wrap(joined, "context"), 1},
+		{"force another stack", WithStackForce(joined), 2},
+		{"stack hidden by %w", WithStack(Join(opaque)), 1},
+		{"stack hidden by legacy wrapper", WithStack(Join(legacyWrapper{leaf})), 1},
+	} {
+		verbose := fmt.Sprintf("%+v", tt.err)
+		if got := strings.Count(verbose, ".TestJoinStackVisibility\n"); got != tt.stacks {
+			t.Errorf("%s: got %d visible stacks, want %d:\n%s", tt.name, got, tt.stacks, verbose)
 		}
 	}
 }
